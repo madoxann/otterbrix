@@ -3,6 +3,7 @@
 #include <components/casts/kernels/null_cast.hpp>
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <iterator>
 
@@ -14,6 +15,68 @@ namespace components::casts {
 
         [[nodiscard]] bool is_literal(const types::complex_logical_type& type) noexcept {
             return type.type() == types::logical_type::STRING_LITERAL;
+        }
+
+        uint8_t integer_decimal_width(types::logical_type type) {
+            using types::logical_type;
+            switch (type) {
+                case logical_type::TINYINT:
+                case logical_type::UTINYINT:
+                    return 3;
+                case logical_type::SMALLINT:
+                case logical_type::USMALLINT:
+                    return 5;
+                case logical_type::INTEGER:
+                case logical_type::UINTEGER:
+                    return 10;
+                case logical_type::BIGINT:
+                    return 19;
+                case logical_type::UBIGINT:
+                    return 20;
+                case logical_type::HUGEINT:
+                case logical_type::UHUGEINT:
+                    return types::DECIMAL_MAX_WIDTH;
+                default:
+                    return 0;
+            }
+        }
+
+        // A decimal literal's width describes the literal, not the range of an integer column compared to it.
+        std::optional<types::complex_logical_type>
+        mixed_decimal_type(std::pmr::memory_resource* resource,
+                           std::span<const types::complex_logical_type> inputs) {
+            uint8_t integer_digits = 0;
+            uint8_t decimal_integer_digits = 0;
+            uint8_t scale = 0;
+            bool has_decimal = false;
+            for (const auto& input : inputs) {
+                if (input.type() == types::logical_type::DECIMAL) {
+                    const auto* decimal = input.extension_as<types::decimal_logical_type_extension>();
+                    decimal_integer_digits =
+                        std::max<uint8_t>(decimal_integer_digits, decimal->width() - decimal->scale());
+                    scale = std::max(scale, decimal->scale());
+                    has_decimal = true;
+                } else {
+                    const auto width = integer_decimal_width(input.type());
+                    if (width == 0) {
+                        return std::nullopt;
+                    }
+                    integer_digits = std::max(integer_digits, width);
+                }
+            }
+            if (!has_decimal || integer_digits == 0) {
+                return std::nullopt;
+            }
+            const auto width = std::max(integer_digits, decimal_integer_digits) + scale;
+            // Keep the existing common-DECIMAL policy when combining ranges needs more than 38 digits.
+            if (width > types::DECIMAL_MAX_WIDTH) {
+                return types::complex_logical_type{types::logical_type::DOUBLE};
+            }
+            auto type = types::complex_logical_type::create_decimal(resource, static_cast<uint8_t>(width), scale);
+            if (type.has_error()) {
+                return std::nullopt;
+            }
+            return std::move(type.value());
         }
 
         // An untyped literal takes the type of whatever it meets or is set to text
@@ -295,6 +358,12 @@ namespace components::casts {
         if (left.type() == types::logical_type::DECIMAL && right.type() == types::logical_type::DECIMAL) {
             return common_decimal_type(left, right);
         }
+        if (left.type() == types::logical_type::DECIMAL || right.type() == types::logical_type::DECIMAL) {
+            const std::array inputs{left, right};
+            if (auto decimal = mixed_decimal_type(resource_, inputs)) {
+                return common_via(left, right, std::move(*decimal));
+            }
+        }
         if (std::optional<common_type> container = common_container_type(left, right)) {
             return container;
         }
@@ -478,6 +547,10 @@ namespace components::casts {
                 folded = step->type;
             }
             return folded;
+        }
+
+        if (auto decimal = mixed_decimal_type(resource_, inputs)) {
+            return decimal;
         }
 
         const bool all_container =

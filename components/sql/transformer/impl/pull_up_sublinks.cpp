@@ -1404,9 +1404,14 @@ namespace components::sql::transform {
             // Only an ungrouped SELECT: a grouped one would have to group by the pulled-up column too.
             const auto target_reads =
                 reads_of(pg_ptr_cast<Node>(node.targetList), qualifier_set{arena}, qualifier_set{arena});
-            if (is_empty_list(node.groupClause) && !node.havingClause && !target_reads.aggregate &&
-                !target_reads.star) {
-                pull_scalars(pull, pg_ptr_cast<Node>(node.targetList), outer);
+            if (is_empty_list(node.groupClause) && !node.havingClause && !target_reads.star) {
+                // The target list keeps its aggregate guard — a pulled column would have to be aggregated
+                // too. The WHERE clause does not: the subquery lifts into a LEFT JOIN grouped by the
+                // correlation key, one row per outer row at most, so the ungrouped outer SUM's multiset —
+                // the Q17 shape — is left alone.
+                if (!target_reads.aggregate) {
+                    pull_scalars(pull, pg_ptr_cast<Node>(node.targetList), outer);
+                }
                 node.whereClause = pull_scalars(pull, node.whereClause, outer);
             }
         }

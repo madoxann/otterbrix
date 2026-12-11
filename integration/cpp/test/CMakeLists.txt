@@ -21,6 +21,18 @@ set( ${PROJECT_NAME}_SOURCES
         test_index_create_failure.cpp
         test_index_key_type_gate.cpp
         test_kernel_type_reachability.cpp
+        test_decimal_multiply.cpp
+        test_derived_column_names.cpp
+        test_q17_outer_sum.cpp
+        test_q4_exists_bound.cpp
+        test_q19_or_common_equi.cpp
+        test_q21_semi_residual.cpp
+        test_q21_residual_across_pushes.cpp
+        test_q2_q17_bare_scalar.cpp
+        test_q20_two_key_scalar.cpp
+        test_q9_composite_inner.cpp
+        test_q21_semi_residual_batched.cpp
+        test_hash_join_flat_index.cpp
         test_catalog_scan_cost.cpp
         test_log_laziness.cpp
         test_index_mirror_gate.cpp
@@ -308,6 +320,15 @@ add_executable(${PROJECT_NAME} ${${PROJECT_NAME}_SOURCES})
 set_source_files_properties(test_pmr_abi_sanitizer_host.cpp
                             PROPERTIES COMPILE_DEFINITIONS "_ADDRESS_SANITIZER=1;OTTERBRIX_TSAN_ENABLED")
 
+# GCC 14 reports the param_storage temporary as maybe-uninitialized in three inlined copies of two functions of
+# this file. The warning stays; only -Werror turns it into an error. Editing the test would change the allocations
+# it measures. B-107 on GCC 15 is about coroutines and stays a separate case.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 14
+   AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 15)
+    set_source_files_properties(test_delete_using_returning_allocations.cpp
+                                PROPERTIES COMPILE_OPTIONS "-Wno-error=maybe-uninitialized")
+endif()
+
 # The fixture-root guard scans this directory's sources at run time; it needs to know where
 # they are. PRIVATE and not a header constant: the path is a property of THIS build.
 target_compile_definitions(${PROJECT_NAME} PRIVATE INTEGRATION_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -390,3 +411,5 @@ target_link_libraries(measure_storage_costs PRIVATE
         Boost::boost
         fmt::fmt
 )
+
+add_subdirectory(tpch)

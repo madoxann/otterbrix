@@ -31,6 +31,8 @@ namespace components::logical_plan {
 
     void node_t::set_result_alias(const std::string& alias) { result_alias_ = alias; }
 
+    void node_t::set_column_names(std::vector<std::string> names) { column_names_ = std::move(names); }
+
     void node_t::reserve_child(std::size_t count) { children_.reserve(count); }
 
     void node_t::append_child(const node_ptr& child) { children_.push_back(child); }

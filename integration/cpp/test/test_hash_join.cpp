@@ -96,7 +96,7 @@ TEST_CASE("integration::cpp::hash_join::substitution") {
         join->append_child(typed_input(res, build_two_int_chunk(res)));
         join->append_child(typed_input(res, build_two_int_chunk(res)));
         join->append_expression(cond);
-        auto optimized = planner::optimizer::rewrite_hash_joins(res, join);
+        auto optimized = planner::optimizer::rewrite_hash_joins(res, join, nullptr);
         auto plan_planned =
             services::planner::create_plan(context, registry, optimized, logical_plan::limit_t::all(), nullptr);
         REQUIRE_FALSE(plan_planned.has_error());
@@ -146,7 +146,7 @@ TEST_CASE("integration::cpp::hash_join::substitution") {
         join->append_child(typed_input(res, build_two_int_chunk(res)));
         join->append_child(typed_input(res, build_two_int_chunk(res)));
         join->append_expression(cond);
-        auto optimized = planner::optimizer::rewrite_hash_joins(res, join);
+        auto optimized = planner::optimizer::rewrite_hash_joins(res, join, nullptr);
         auto plan_planned =
             services::planner::create_plan(context, registry, optimized, logical_plan::limit_t::all(), nullptr);
         REQUIRE_FALSE(plan_planned.has_error());
@@ -180,7 +180,7 @@ TEST_CASE("integration::cpp::hash_join::substitution") {
         join->append_child(typed_input(res, build_two_int_chunk(res)));
         join->append_child(typed_input(res, build_two_int_chunk(res)));
         join->append_expression(cond);
-        auto optimized = planner::optimizer::rewrite_hash_joins(res, join);
+        auto optimized = planner::optimizer::rewrite_hash_joins(res, join, nullptr);
         auto plan_planned =
             services::planner::create_plan(context, registry, optimized, logical_plan::limit_t::all(), nullptr);
         REQUIRE_FALSE(plan_planned.has_error());
@@ -388,7 +388,7 @@ TEST_CASE("integration::cpp::hash_join::build_side_selection") {
         join->append_child(right_child);
         join->append_expression(cond);
 
-        auto optimized = planner::optimizer::rewrite_hash_joins(res, join);
+        auto optimized = planner::optimizer::rewrite_hash_joins(res, join, nullptr);
         auto plan_planned =
             services::planner::create_plan(context, registry, optimized, logical_plan::limit_t::all(), nullptr);
         REQUIRE_FALSE(plan_planned.has_error());

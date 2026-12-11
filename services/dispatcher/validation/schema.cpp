@@ -213,6 +213,23 @@ namespace services::dispatcher::validation {
                 }
                 result = std::move(filtered);
             }
+            // A key that carries a source element names a column OF that source: namesakes the row
+            // holds from other sources never capture it (the same word the two-schema path keeps).
+            if (key.source_element() != NO_SOURCE_ELEMENT && result.size() > 1) {
+                type_paths own;
+                own.reserve(result.size());
+                for (const auto& candidate : result) {
+                    if (candidate.path.empty() || candidate.path.front() >= schema.size()) {
+                        continue;
+                    }
+                    if (of_relation(schema[candidate.path.front()], key.source_element())) {
+                        own.push_back(candidate);
+                    }
+                }
+                if (!own.empty()) {
+                    result = std::move(own);
+                }
+            }
             if (result.size() > 1) {
                 return ambiguous_key(resource, truncated_key);
             }

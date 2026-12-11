@@ -441,9 +441,13 @@ namespace components::sql::transform {
         types::int128_t as_int128{0};
         types::uint128_t as_uint128{0};
         double as_double{0.0};
+        // Ширина и масштаб точного дробного литерала при type == DECIMAL; значение — as_int128.
+        uint8_t decimal_width{0};
+        uint8_t decimal_scale{0};
     };
 
-    // BIGINT/HUGEINT/UHUGEINT by magnitude, DOUBLE only if fractional; out-of-range is refused, not rounded.
+    // BIGINT/HUGEINT/UHUGEINT by magnitude, an ordinary fractional literal is an exact DECIMAL typed by its
+    // writing (exponent notation stays DOUBLE); out-of-range is refused, not rounded.
     core::result_wrapper_t<numeric_literal_t> parse_numeric_literal(std::pmr::memory_resource* resource, Value* value);
 
     core::result_wrapper_t<vector::vector_t> numeric_literal_value(std::pmr::memory_resource* resource, Value* value);

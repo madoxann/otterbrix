@@ -311,7 +311,7 @@ TEST_CASE("integration::cpp::star_join_e2e::optimized_plan_all_hash_no_cross") {
     REQUIRE_FALSE(validated.has_error());
 
     node_ptr out = planner::optimizer::promote_cross_joins(res, agg);
-    out = planner::optimizer::rewrite_hash_joins(res, out);
+    out = planner::optimizer::rewrite_hash_joins(res, out, nullptr);
 
     const std::string plan = out->to_string();
     INFO(plan);
@@ -667,4 +667,233 @@ TEST_CASE("integration::cpp::star_join_e2e::remap_select_jsonb_extract") {
         }
     }
     CHECK(rows == "100,1000,10;200,2000,20;100,2000,30;200,1000,40;");
+}
+
+// Snowflake (Q9 shape) with a composite fact key: region <- nation <- supplier <- lineitem,
+// plus partsupp joined to lineitem by TWO keys. The far leaf (region) precedes its parent
+// (nation) in FROM, so a naive FROM-order promotion leaves the `... x partsupp` boundary a
+// CROSS (a Nested Loop in EXPLAIN). The snowflake reorder (center + adjacency) makes every
+// boundary an inner hash join; the rows are unchanged (cardinality-preserving), including a
+// NULL key and an unmatched key that drop.
+TEST_CASE("integration::cpp::star_join_e2e::snowflake_composite_rows_and_no_nested_loop") {
+    auto config = test_create_config(integration_fixture_path("test_star_join_e2e/snowflake"));
+    test_clear_directory(config);
+    test_spaces space(config);
+    auto dispatcher = space.dispatcher();
+    auto session = otterbrix::session_id_t();
+
+    const std::string db = "snowdb";
+    dispatcher->execute_sql(session, "CREATE SCHEMA " + db + ";");
+    auto run = [&](const std::string& sql) { return dispatcher->execute_sql(session, sql); };
+    auto create = [&](const std::string& t) { REQUIRE(run("CREATE TABLE " + db + "." + t + "();")->is_success()); };
+
+    create("region");
+    create("nation");
+    create("supplier");
+    create("partsupp");
+    create("lineitem");
+
+    REQUIRE(run("INSERT INTO " + db + ".region (r_key) VALUES (1), (2);")->is_success());
+    REQUIRE(run("INSERT INTO " + db + ".nation (n_key, n_region) VALUES (10, 1), (11, 2);")->is_success());
+    REQUIRE(run("INSERT INTO " + db + ".supplier (s_key, s_nation) VALUES (100, 10), (101, 11);")->is_success());
+    REQUIRE(run("INSERT INTO " + db + ".partsupp (ps_part, ps_supp) VALUES (1000, 100), (1000, 100), (1000, 999), (2000, 101), (3000, 100);")
+                ->is_success());
+    REQUIRE(run("INSERT INTO " + db + ".lineitem (l_part, l_supp) VALUES (1000, 100), (2000, 101), (9999, 999), (NULL, 100);")
+                ->is_success());
+
+    const std::string sql = "SELECT l_part, l_supp, r_key, ps_part FROM " + db + ".region, " + db + ".nation, " +
+                            db + ".supplier, " + db + ".partsupp, " + db + ".lineitem "
+                            "WHERE l_supp = s_key AND s_nation = n_key AND n_region = r_key "
+                            "AND ps_part = l_part AND ps_supp = l_supp ORDER BY l_part;";
+
+    auto cur = run(sql);
+    REQUIRE(cur->is_success());
+    // lineitem (1000,100) matches the TWO (1000,100) partsupp rows (multiplicity survives) and NOT
+    // (1000,999) (the second composite key is applied); lineitem (2000,101) matches its one pair;
+    // (9999,999) and (NULL,100) drop. Losing ps_supp would add a (1000,999) row -> 4 rows, not 3.
+    REQUIRE(cur->size() == 3);
+
+    auto row = [&](size_t r, size_t c) {
+        auto cell = cur->get<int64_t>(c, r);
+        REQUIRE_FALSE(cell.has_error());
+        return cell.value();
+    };
+    CHECK(row(0, 0) == 1000);
+    CHECK(row(0, 1) == 100);
+    CHECK(row(0, 2) == 1);
+    CHECK(row(0, 3) == 1000);
+    CHECK(row(1, 0) == 1000);
+    CHECK(row(1, 1) == 100);
+    CHECK(row(1, 2) == 1);
+    CHECK(row(1, 3) == 1000);
+    CHECK(row(2, 0) == 2000);
+    CHECK(row(2, 1) == 101);
+    CHECK(row(2, 2) == 2);
+    CHECK(row(2, 3) == 2000);
+
+    // The reorder removed the dimension cartesian: no Nested Loop remains, only Hash Join.
+    auto plan = run("EXPLAIN " + sql);
+    REQUIRE(plan->is_success());
+    std::string t;
+    for (size_t r = 0; r < plan->size(); ++r) {
+        auto cell = plan->get<std::string_view>(0, r);
+        REQUIRE_FALSE(cell.has_error());
+        t += std::string(cell.value());
+        t += '\n';
+    }
+    INFO(t);
+    CHECK(t.find("Nested Loop") == std::string::npos);
+    CHECK(t.find("Hash Join") != std::string::npos);
+}
+
+// (Q13) A LEFT join with a right-only ON predicate (o_comment NOT LIKE ...) must hash on the eq
+// and push the predicate onto the build side, not lower to a Nested Loop. Rows are the LEFT
+// semantics: a discarded (special) order leaves its customer with NULL, a NULL comment never
+// matches, and a customer with no order stays with NULL.
+TEST_CASE("integration::cpp::star_join_e2e::left_join_right_only_on_hashes_and_rows") {
+    auto config = test_create_config(integration_fixture_path("test_star_join_e2e/q13"));
+    test_clear_directory(config);
+    test_spaces space(config);
+    auto dispatcher = space.dispatcher();
+    auto session = otterbrix::session_id_t();
+
+    const std::string db = "q13db";
+    dispatcher->execute_sql(session, "CREATE SCHEMA " + db + ";");
+    auto run = [&](const std::string& sql) { return dispatcher->execute_sql(session, sql); };
+    REQUIRE(run("CREATE TABLE " + db + ".customer ();")->is_success());
+    REQUIRE(run("CREATE TABLE " + db + ".orders ();")->is_success());
+
+    REQUIRE(run("INSERT INTO " + db + ".customer (c_key) VALUES (1), (2), (3), (4);")->is_success());
+    REQUIRE(run("INSERT INTO " + db + ".orders (o_key, o_cust, o_comment) VALUES "
+                "(100, 1, 'regular'), (101, 1, 'special request'), (102, 1, 'regular2'), "
+                "(103, 2, NULL), (104, 4, 'special');")
+                ->is_success());
+
+    const std::string sql = "SELECT c_key, o_key FROM " + db + ".customer LEFT JOIN " + db +
+                            ".orders ON c_key = o_cust AND o_comment NOT LIKE '%special%' "
+                            "ORDER BY c_key, o_key;";
+
+    auto cur = run(sql);
+    REQUIRE(cur->is_success());
+    REQUIRE(cur->size() == 5);
+    // (1,100) (1,102) (2,NULL) (3,NULL) (4,NULL): customer 1 keeps its two regular orders, its
+    // special order is discarded; customer 2's NULL comment never matches (NULL NOT LIKE is UNKNOWN);
+    // customer 3 has no order and customer 4 only a discarded order, so both keep NULL.
+    CHECK(cur->get<int64_t>(0, 0).value() == 1);
+    CHECK(cur->get<int64_t>(1, 0).value() == 100);
+    CHECK(cur->get<int64_t>(0, 1).value() == 1);
+    CHECK(cur->get<int64_t>(1, 1).value() == 102);
+    CHECK(cur->get<int64_t>(0, 2).value() == 2);
+    CHECK(cur->is_null(1, 2).value() == true);
+    CHECK(cur->get<int64_t>(0, 3).value() == 3);
+    CHECK(cur->is_null(1, 3).value() == true);
+    CHECK(cur->get<int64_t>(0, 4).value() == 4);
+    CHECK(cur->is_null(1, 4).value() == true);
+
+    // The right-only predicate moved to the build side: no Nested Loop remains, only Hash Join.
+    auto plan = run("EXPLAIN " + sql);
+    REQUIRE(plan->is_success());
+    std::string t;
+    for (size_t r = 0; r < plan->size(); ++r) {
+        auto cell = plan->get<std::string_view>(0, r);
+        REQUIRE_FALSE(cell.has_error());
+        t += std::string(cell.value());
+        t += '\n';
+    }
+    INFO(t);
+    CHECK(t.find("Nested Loop") == std::string::npos);
+    CHECK(t.find("Hash Join") != std::string::npos);
+}
+
+// A regex-mode match (`~`, not a glob LIKE) must NOT be pushed to the build: it lowers to a nested
+// loop, because a raw regex can fail RE2 compilation. Only a static glob LIKE/NOT LIKE is pushed.
+TEST_CASE("integration::cpp::star_join_e2e::left_join_regex_mode_not_pushed") {
+    auto config = test_create_config(integration_fixture_path("test_star_join_e2e/q13regex"));
+    test_clear_directory(config);
+    test_spaces space(config);
+    auto dispatcher = space.dispatcher();
+    auto session = otterbrix::session_id_t();
+
+    const std::string db = "q13re";
+    dispatcher->execute_sql(session, "CREATE SCHEMA " + db + ";");
+    auto run = [&](const std::string& sql) { return dispatcher->execute_sql(session, sql); };
+    REQUIRE(run("CREATE TABLE " + db + ".customer ();")->is_success());
+    REQUIRE(run("CREATE TABLE " + db + ".orders ();")->is_success());
+    REQUIRE(run("INSERT INTO " + db + ".customer (c_key) VALUES (1);")->is_success());
+    REQUIRE(run("INSERT INTO " + db + ".orders (o_key, o_cust, o_comment) VALUES (100, 1, 'regular');")
+                ->is_success());
+
+    const std::string sql = "SELECT c_key, o_key FROM " + db + ".customer LEFT JOIN " + db +
+                            ".orders ON c_key = o_cust AND o_comment ~ 'reg';";
+
+    auto plan = run("EXPLAIN " + sql);
+    REQUIRE(plan->is_success());
+    std::string t;
+    for (size_t r = 0; r < plan->size(); ++r) {
+        auto cell = plan->get<std::string_view>(0, r);
+        REQUIRE_FALSE(cell.has_error());
+        t += std::string(cell.value());
+        t += '\n';
+    }
+    INFO(t);
+    CHECK(t.find("Nested Loop") != std::string::npos);
+}
+
+// (Q2) A comma snowflake whose WHERE holds a correlated scalar min() is decorrelated into a LEFT
+// join over an independent aggregate. The LEFT join and its ON stay, but the comma spine under it
+// must be reordered so no `part x supplier` cross survives. Rows: the min() picks the cheapest
+// partsupp per part, so the more expensive supplier is dropped (a NULL-extension never materializes
+// here, but a part with no partsupp would).
+TEST_CASE("integration::cpp::star_join_e2e::left_scalar_subquery_reorders_no_cross") {
+    auto config = test_create_config(integration_fixture_path("test_star_join_e2e/q2"));
+    test_clear_directory(config);
+    test_spaces space(config);
+    auto dispatcher = space.dispatcher();
+    auto session = otterbrix::session_id_t();
+
+    const std::string db = "q2db";
+    dispatcher->execute_sql(session, "CREATE SCHEMA " + db + ";");
+    auto run = [&](const std::string& sql) { return dispatcher->execute_sql(session, sql); };
+    REQUIRE(run("CREATE TABLE " + db + ".part ();")->is_success());
+    REQUIRE(run("CREATE TABLE " + db + ".supplier ();")->is_success());
+    REQUIRE(run("CREATE TABLE " + db + ".partsupp ();")->is_success());
+    REQUIRE(run("INSERT INTO " + db + ".part (p_key) VALUES (1), (2), (3);")->is_success());
+    REQUIRE(run("INSERT INTO " + db + ".supplier (s_key) VALUES (10), (11), (12);")->is_success());
+    REQUIRE(run("INSERT INTO " + db + ".partsupp (ps_part, ps_supp, ps_cost) VALUES "
+                "(1, 10, 100), (1, 11, 100), (1, 12, 200), (2, 10, 300), (3, 10, NULL);")
+                ->is_success());
+
+    const std::string sql = "SELECT p_key, s_key, ps_cost FROM " + db + ".part, " + db + ".supplier, " + db +
+                            ".partsupp WHERE p_key = ps_part AND s_key = ps_supp "
+                            "AND ps_cost = (SELECT min(ps_cost) FROM " + db + ".partsupp WHERE ps_part = p_key) "
+                            "ORDER BY p_key, s_key;";
+
+    auto cur = run(sql);
+    REQUIRE(cur->is_success());
+    REQUIRE(cur->size() == 3);
+    // (1,10,100) (1,11,100) (2,10,300): part 1 has a TIE at cost 100 across suppliers 10 and 11
+    // (supplier 12's 200 is not the min); part 3's only cost is NULL, so min is NULL and the row drops.
+    CHECK(cur->get<int64_t>(0, 0).value() == 1);
+    CHECK(cur->get<int64_t>(1, 0).value() == 10);
+    CHECK(cur->get<int64_t>(2, 0).value() == 100);
+    CHECK(cur->get<int64_t>(0, 1).value() == 1);
+    CHECK(cur->get<int64_t>(1, 1).value() == 11);
+    CHECK(cur->get<int64_t>(2, 1).value() == 100);
+    CHECK(cur->get<int64_t>(0, 2).value() == 2);
+    CHECK(cur->get<int64_t>(1, 2).value() == 10);
+    CHECK(cur->get<int64_t>(2, 2).value() == 300);
+
+    // The comma spine under the LEFT join has no Nested Loop (cross) left.
+    auto plan = run("EXPLAIN " + sql);
+    REQUIRE(plan->is_success());
+    std::string t;
+    for (size_t r = 0; r < plan->size(); ++r) {
+        auto cell = plan->get<std::string_view>(0, r);
+        REQUIRE_FALSE(cell.has_error());
+        t += std::string(cell.value());
+        t += '\n';
+    }
+    INFO(t);
+    CHECK(t.find("Nested Loop") == std::string::npos);
+    CHECK(t.find("Hash Join") != std::string::npos);
 }

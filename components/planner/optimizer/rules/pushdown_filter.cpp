@@ -740,7 +740,15 @@ namespace components::planner::optimizer {
                         source_has_select = true;
                 }
 
-                if (source_has_sort && !source_has_group && !source_has_match) {
+                // A clause-less aggregate directly over a JOIN is a transparent container: the match
+                // moves into it and the walk continues over its own data child (a join side a rewrite
+                // lowered through one, and the push had to stop above it). Anything else a bare
+                // aggregate wraps — a CTE body, a name-resolved source — keeps its boundary: the
+                // negatives of the CTE pushdown stay correct.
+                const bool source_bare = !source_has_sort && !source_has_group && !source_has_match &&
+                                         !source_has_select && !source_agg->children().empty() &&
+                                         source_agg->children()[0]->type() == node_type::join_t;
+                if ((source_has_sort || source_bare) && !source_has_group && !source_has_match) {
                     source_agg->append_child(match_child);
                     return pushdown_filter_impl(resource, source);
                 }
@@ -861,10 +869,13 @@ namespace components::planner::optimizer {
                     const bool left_width_known = join->children()[0]->has_output_types();
                     const size_t left_width = left_width_known ? join->children()[0]->output_types().size() : 0;
 
-                    // Only push below a row-preserving side (full preserves neither).
+                    // Only push below a row-preserving side (full preserves neither). A semi/anti emits its
+                    // LEFT rows unchanged, so a filter over their columns moves below it
+                    // (σ(semi(L,R)) = semi(σ(L),R)); its right side never reaches the output.
                     const auto jt = join->type();
-                    const bool can_push_left =
-                        jt == join_type::inner || jt == join_type::cross || jt == join_type::left;
+                    const bool keeps_probe = jt == join_type::semi || jt == join_type::anti;
+                    const bool can_push_left = jt == join_type::inner || jt == join_type::cross ||
+                                               jt == join_type::left || keeps_probe;
                     const bool can_push_right =
                         (jt == join_type::inner || jt == join_type::cross || jt == join_type::right) &&
                         left_width_known;

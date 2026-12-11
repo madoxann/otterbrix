@@ -232,6 +232,9 @@ namespace components::sql::transform {
                                                        const vector::vector_t& value,
                                                        uint64_t source_row) {
         const auto bound = vector::make_constant_copy(resource_, value, source_row);
+        auto* consumer = consumer_of(plan_.sub_queries.back());
+        auto* placeholder = static_cast<logical_plan::node_data_t*>(consumer->children().front().get());
+        auto& deferred = placeholder->deferred_cells();
         for (const auto& param : locations) {
             if (param.chunk_index >= param_insert_rows_.size()) {
                 continue;
@@ -250,6 +253,22 @@ namespace components::sql::transform {
                                                           "', which is missing from the INSERT working chunk",
                                                       resource_});
             }
+            const auto col_type = column->type().type();
+            const auto val_type = bound.type().type();
+            using types::logical_type;
+            const bool decimal_pair =
+                (col_type == logical_type::DECIMAL &&
+                 (val_type == logical_type::DECIMAL || types::is_arithmetic_numeric(val_type))) ||
+                (val_type == logical_type::DECIMAL && types::is_arithmetic_numeric(col_type));
+            uint64_t global_row = param.row;
+            if (decimal_pair || !deferred.empty()) {
+                for (size_t index = 0; index < param.chunk_index; ++index) {
+                    global_row += param_insert_rows_[index].size();
+                }
+                std::erase_if(deferred, [&](const auto& cell) {
+                    return cell.row == global_row && cell.column == column_index;
+                });
+            }
             if (!bound.is_null(0) && column->type() != bound.type()) {
                 // A cell some OTHER writer stored (a literal or another parameter) pins
                 // the column: it must survive the retype by conversion. Cells of THIS
@@ -264,8 +283,12 @@ namespace components::sql::transform {
                         }
                     }
                 }
-                const auto col_type = column->type().type();
-                const auto val_type = bound.type().type();
+                if (foreign_cells_present && decimal_pair) {
+                    // Resolve this cell against the actual table column, preserving the decimal's scale.
+                    column->set_null(param.row, true);
+                    deferred.push_back(logical_plan::deferred_cell_t{global_row, column_index, bound, {}});
+                    continue;
+                }
                 types::complex_logical_type target = bound.type();
                 if (foreign_cells_present) {
                     if (types::is_arithmetic_numeric(col_type) && types::is_arithmetic_numeric(val_type)) {

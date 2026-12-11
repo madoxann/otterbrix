@@ -38,6 +38,10 @@ namespace components::logical_plan {
         std::pmr::vector<expression_ptr>& expressions();
 
         void set_result_alias(const std::string& alias);
+        // The FROM alias's column name list: the validator renames this node's output positionally, where
+        // the width — a star inside — is known. Empty means no list.
+        void set_column_names(std::vector<std::string> names);
+        const std::vector<std::string>& column_names() const noexcept { return column_names_; }
         void reserve_child(std::size_t count);
         void append_child(const node_ptr& child);
         void append_expression(const expression_ptr& expression);
@@ -102,6 +106,7 @@ namespace components::logical_plan {
         const node_type type_;
         qualified_name_t target_;
         std::string result_alias_;
+        std::vector<std::string> column_names_;
         std::pmr::vector<node_ptr> children_;
         std::pmr::vector<expression_ptr> expressions_;
         // See table_oid()/set_table_oid() above. Default INVALID_OID; enrich

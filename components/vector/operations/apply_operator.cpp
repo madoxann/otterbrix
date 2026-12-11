@@ -354,17 +354,93 @@ namespace components::vector::operations {
             return vector.type().extension_as<types::decimal_logical_type_extension>()->width();
         }
 
+        // Произведение int128 может само переполнить int128 до какой-либо проверки, поэтому граница вычисляется
+        // делением, а не умножением.
         bool multiplication_overflows(types::int128_t lhs, types::int128_t rhs) noexcept {
             if (lhs == 0 || rhs == 0) {
                 return false;
             }
-            const types::int128_t product = lhs * rhs;
-            return product / rhs != lhs;
+            constexpr types::int128_t max = std::numeric_limits<types::int128_t>::max();
+            constexpr types::int128_t min = std::numeric_limits<types::int128_t>::min();
+            if (lhs > 0) {
+                return rhs > 0 ? lhs > max / rhs : rhs < min / lhs;
+            }
+            return rhs > 0 ? lhs < min / rhs : lhs < max / rhs;
         }
 
+        // Реп значения DECIMAL при физическом носителе столбца; все носители — знаковые целые до int128.
+        types::int128_t decimal_rep(const vector_t& vector, uint64_t row) {
+            switch (vector.type().to_physical_type()) {
+                case types::physical_type::INT16:
+                    return vector.get_value<int16_t>(row);
+                case types::physical_type::INT32:
+                    return vector.get_value<int32_t>(row);
+                case types::physical_type::INT64:
+                    return vector.get_value<int64_t>(row);
+                case types::physical_type::INT128:
+                    return vector.get_value<types::int128_t>(row);
+                default:
+                    assert(false && "decimal_rep: not a decimal storage");
+                    return 0;
+            }
+        }
+
+        void write_decimal_rep(vector_t* vector, uint64_t row, types::int128_t rep) {
+            switch (vector->type().to_physical_type()) {
+                case types::physical_type::INT16:
+                    vector->set_value(row, static_cast<int16_t>(rep));
+                    break;
+                case types::physical_type::INT32:
+                    vector->set_value(row, static_cast<int32_t>(rep));
+                    break;
+                case types::physical_type::INT64:
+                    vector->set_value(row, static_cast<int64_t>(rep));
+                    break;
+                case types::physical_type::INT128:
+                    vector->set_value(row, rep);
+                    break;
+                default:
+                    assert(false && "write_decimal_rep: not a decimal storage");
+                    break;
+            }
+        }
+
+        // Произведение DECIMAL при исходных масштабах операндов: репы перемножаются точно, и их произведение — уже
+        // реп результата при s1+s2; усечения нет. Носители операндов и результата могут различаться. Значение за
+        // пределами 10^ширины результата отказывает numeric_value_out_of_range.
+        core::error_t decimal_multiply_rows(const vector_t& left,
+                                            const vector_t& right,
+                                            vector_t* output,
+                                            uint64_t count,
+                                            const bool* active) {
+            const types::int128_t limit = types::POWERS_OF_TEN[decimal_width(*output)];
+            core::error_t failure = core::error_t::no_error();
+            auto error = each_row(left, right, output, count, active, [&](uint64_t row) {
+                if (failure.contains_error()) {
+                    return;
+                }
+                const auto lhs = decimal_rep(left, row);
+                const auto rhs = decimal_rep(right, row);
+                if (multiplication_overflows(lhs, rhs)) {
+                    failure = core::error_t(core::error_code_t::numeric_value_out_of_range,
+                                            std::pmr::string{"decimal overflow", output->resource()});
+                    return;
+                }
+                const types::int128_t scaled = lhs * rhs;
+                if (scaled >= limit || scaled <= -limit) {
+                    failure = core::error_t(core::error_code_t::numeric_value_out_of_range,
+                                            std::pmr::string{"decimal overflow", output->resource()});
+                    return;
+                }
+                write_decimal_rep(output, row, scaled);
+            });
+            return failure.contains_error() ? failure : error;
+        }
+
+        // Деление DECIMAL: операнды и результат приведены к одной шкале, частное — деление репов делимого,
+        // умноженного на 10^шкалы, на реп делителя, с усечением к нулю.
         template<typename T>
-        core::error_t decimal_scaled_rows(operator_code code,
-                                          const vector_t& left,
+        core::error_t decimal_scaled_rows(const vector_t& left,
                                           const vector_t& right,
                                           vector_t* output,
                                           uint8_t width,
@@ -385,27 +461,17 @@ namespace components::vector::operations {
                     }
                     const auto lhs = static_cast<types::int128_t>(left.get_value<T>(row));
                     const auto rhs = static_cast<types::int128_t>(right.get_value<T>(row));
-                    types::int128_t scaled = 0;
-                    if (code == operator_code::multiply) {
-                        if (multiplication_overflows(lhs, rhs)) {
-                            failure = core::error_t(core::error_code_t::numeric_value_out_of_range,
-                                                    std::pmr::string{"decimal overflow", output->resource()});
-                            return;
-                        }
-                        scaled = lhs * rhs / factor;
-                    } else {
-                        if (rhs == 0) {
-                            failure = core::error_t(core::error_code_t::division_by_zero,
-                                                    std::pmr::string{"division by zero", output->resource()});
-                            return;
-                        }
-                        if (multiplication_overflows(lhs, factor)) {
-                            failure = core::error_t(core::error_code_t::numeric_value_out_of_range,
-                                                    std::pmr::string{"decimal overflow", output->resource()});
-                            return;
-                        }
-                        scaled = lhs * factor / rhs;
+                    if (rhs == 0) {
+                        failure = core::error_t(core::error_code_t::division_by_zero,
+                                                std::pmr::string{"division by zero", output->resource()});
+                        return;
                     }
+                    if (multiplication_overflows(lhs, factor)) {
+                        failure = core::error_t(core::error_code_t::numeric_value_out_of_range,
+                                                std::pmr::string{"decimal overflow", output->resource()});
+                        return;
+                    }
+                    const types::int128_t scaled = lhs * factor / rhs;
                     if (scaled >= limit || scaled <= -limit) {
                         failure = core::error_t(core::error_code_t::numeric_value_out_of_range,
                                                 std::pmr::string{"decimal overflow", output->resource()});
@@ -420,15 +486,14 @@ namespace components::vector::operations {
         template<typename...>
         struct decimal_dispatch {
             template<typename T>
-            core::error_t operator()(operator_code code,
-                                     const vector_t& left,
+            core::error_t operator()(const vector_t& left,
                                      const vector_t& right,
                                      vector_t* output,
                                      uint8_t width,
                                      uint8_t scale,
                                      uint64_t count,
                                      const bool* active) {
-                return decimal_scaled_rows<T>(code, left, right, output, width, scale, count, active);
+                return decimal_scaled_rows<T>(left, right, output, width, scale, count, active);
             }
         };
 
@@ -473,6 +538,10 @@ namespace components::vector::operations {
 
         // Scaling an interval applies one factor to all three components
         double numeric_at(const vector_t& vector, uint64_t row) noexcept {
+            if (is_decimal(vector)) {
+                return static_cast<double>(decimal_rep(vector, row)) /
+                       static_cast<double>(types::POWERS_OF_TEN[decimal_scale(vector)]);
+            }
             switch (vector.type().to_physical_type()) {
                 case types::physical_type::INT8:
                     return static_cast<double>(vector.get_value<int8_t>(row));
@@ -975,13 +1044,25 @@ namespace components::vector::operations {
         } else if (is_temporal_arithmetic(left, right)) {
             return temporal_arithmetic(code, left, right, output, count, active_rows);
         }
+        // Произведение DECIMAL идёт при исходных масштабах операндов (результат — s1+s2), без приведения к общему
+        // типу; носители операндов могут различаться.
+        if (is_decimal(left) && code == operator_code::multiply) {
+            if (!is_decimal(right) || !is_decimal(*output) ||
+                decimal_scale(*output) != uint16_t{decimal_scale(left)} + decimal_scale(right)) {
+                return core::error_t(
+                    core::error_code_t::internal_error,
+                    std::pmr::string{"decimal multiply result must carry the sum of operand scales",
+                                     output->resource()});
+            }
+            return decimal_multiply_rows(left, right, output, count, active_rows);
+        }
         // If casts were applied correctly, left and right should be the same
         if (left.type().to_physical_type() != right.type().to_physical_type()) {
             return core::error_t(
                 core::error_code_t::internal_error,
                 std::pmr::string{"operator operands must be pre-cast to a common type", output->resource()});
         }
-        if (is_decimal(left) && (code == operator_code::multiply || code == operator_code::divide)) {
+        if (is_decimal(left) && code == operator_code::divide) {
             if (!is_decimal(right) || !is_decimal(*output) || decimal_scale(left) != decimal_scale(right) ||
                 decimal_scale(left) != decimal_scale(*output)) {
                 return core::error_t(
@@ -989,7 +1070,6 @@ namespace components::vector::operations {
                     std::pmr::string{"decimal operands and result must share a scale", output->resource()});
             }
             return types::simple_physical_type_switch<decimal_dispatch>(left.type().to_physical_type(),
-                                                                        code,
                                                                         left,
                                                                         right,
                                                                         output,

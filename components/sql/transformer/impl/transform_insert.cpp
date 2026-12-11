@@ -379,13 +379,36 @@ namespace components::sql::transform {
                                 }
                                 const auto literal_type =
                                     tag == T_String ? types::logical_type::STRING_LITERAL : number.type;
+                                if (it == chunk.data.end() && literal_type == types::logical_type::DECIMAL) {
+                                    // Точный дробный литерал: колонка — DECIMAL с шириной и масштабом записи.
+                                    VALUE_OR_RETURN(auto column_type,
+                                                    types::complex_logical_type::create_decimal(resource_,
+                                                                                                number.decimal_width,
+                                                                                                number.decimal_scale));
+                                    column_type.set_alias(field_name);
+                                    chunk.data.emplace_back(resource_, std::move(column_type), chunk.capacity());
+                                    it = chunk.data.end() - 1;
+                                }
                                 if (it == chunk.data.end()) {
                                     types::complex_logical_type column_type{literal_type};
                                     column_type.set_alias(field_name);
                                     chunk.data.emplace_back(resource_, std::move(column_type), chunk.capacity());
                                     it = chunk.data.end() - 1;
                                 }
-                                if (it->type().type() == literal_type) {
+                                // У DECIMAL совпадение — с шириной и масштабом: литерал другой записи колонки
+                                // уходит в общий путь с приведением, а не пишется в более узкий носитель.
+                                const bool column_matches =
+                                    it->type().type() != literal_type
+                                        ? false
+                                        : literal_type != types::logical_type::DECIMAL
+                                              ? true
+                                              : it->type()
+                                                        .extension_as<types::decimal_logical_type_extension>()
+                                                        ->width() == number.decimal_width &&
+                                                    it->type()
+                                                        .extension_as<types::decimal_logical_type_extension>()
+                                                        ->scale() == number.decimal_scale;
+                                if (column_matches) {
                                     switch (literal_type) {
                                         case types::logical_type::BIGINT:
                                             it->set_value(chunk_row, int64_t{number.as_int64});
@@ -398,6 +421,28 @@ namespace components::sql::transform {
                                             break;
                                         case types::logical_type::DOUBLE:
                                             it->set_value(chunk_row, double{number.as_double});
+                                            break;
+                                        case types::logical_type::DECIMAL:
+                                            switch (it->type().to_physical_type()) {
+                                                case types::physical_type::INT16:
+                                                    it->set_value(chunk_row,
+                                                                  static_cast<int16_t>(number.as_int128));
+                                                    break;
+                                                case types::physical_type::INT32:
+                                                    it->set_value(chunk_row,
+                                                                  static_cast<int32_t>(number.as_int128));
+                                                    break;
+                                                case types::physical_type::INT64:
+                                                    it->set_value(chunk_row,
+                                                                  static_cast<int64_t>(number.as_int128));
+                                                    break;
+                                                case types::physical_type::INT128:
+                                                    it->set_value(chunk_row, types::int128_t{number.as_int128});
+                                                    break;
+                                                default:
+                                                    assert(false);
+                                                    break;
+                                            }
                                             break;
                                         case types::logical_type::STRING_LITERAL:
                                             it->set_value(chunk_row, std::string_view{strVal(literal)});

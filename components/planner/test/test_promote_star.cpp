@@ -401,7 +401,7 @@ TEST_CASE("optimizer::promote_star::fact_last_star_reordered_fact_first") {
 
     // The rule under test, then the hash selection that runs after it.
     node_ptr out = planner::optimizer::promote_cross_joins(res, agg);
-    out = planner::optimizer::rewrite_hash_joins(res, out);
+    out = planner::optimizer::rewrite_hash_joins(res, out, nullptr);
     REQUIRE(out.get() == agg.get());
     auto* agg_after = static_cast<node_aggregate_t*>(out.get());
 
@@ -519,7 +519,7 @@ TEST_CASE("optimizer::promote_star::three_table_chain_not_reordered") {
     REQUIRE_FALSE(validated.has_error());
 
     node_ptr out = planner::optimizer::promote_cross_joins(res, agg);
-    out = planner::optimizer::rewrite_hash_joins(res, out);
+    out = planner::optimizer::rewrite_hash_joins(res, out, nullptr);
     auto* agg_after = static_cast<node_aggregate_t*>(out.get());
 
     // Outer join claims b_v=c_k, keeps `c` on the right (NOT reordered).
@@ -595,7 +595,7 @@ TEST_CASE("optimizer::promote_star::no_group_computed_order_by_remapped") {
     REQUIRE(sel0->key().path()[0] == 41); // lo_orderkey merged
 
     node_ptr out = planner::optimizer::promote_cross_joins(res, agg);
-    out = planner::optimizer::rewrite_hash_joins(res, out);
+    out = planner::optimizer::rewrite_hash_joins(res, out, nullptr);
 
     // Sort operands P-remapped; ASC/DESC preserved on the own key.
     CHECK(as_key(computed_sort->params()[0]).path()[0] == 12); // lo_revenue    53 -> 12
@@ -654,7 +654,7 @@ TEST_CASE("optimizer::promote_star::no_group_select_case_condition_remapped") {
     REQUIRE(as_key(cond_after_validate->left()).path()[0] == 53); // lo_revenue merged
 
     node_ptr out = planner::optimizer::promote_cross_joins(res, agg);
-    out = planner::optimizer::rewrite_hash_joins(res, out);
+    out = planner::optimizer::rewrite_hash_joins(res, out, nullptr);
 
     auto* cond_after = static_cast<compare_expression_t*>(as_expr(case_expr->params()[0]).get());
     CHECK(as_key(cond_after->left()).path()[0] == 12); // lo_revenue 53 -> 12 (condition remapped)
@@ -690,7 +690,7 @@ TEST_CASE("optimizer::promote_star::select_star_bails_to_canonical") {
     REQUIRE_FALSE(validated.has_error());
 
     node_ptr out = planner::optimizer::promote_cross_joins(res, agg);
-    out = planner::optimizer::rewrite_hash_joins(res, out);
+    out = planner::optimizer::rewrite_hash_joins(res, out, nullptr);
 
     // Canonical partial promotion: at least one CROSS join survives (the dimension
     // boundaries the fact-last shape cannot claim). A full star reorder would leave
@@ -703,9 +703,10 @@ TEST_CASE("optimizer::promote_star::select_star_bails_to_canonical") {
 }
 
 // ----------------------------------------------------------------------------
-// Fact-last snowflake — a dim-dim edge makes this NOT a clean single-fact star, so
-// the pre-normalizer bails and the canonical per-boundary promotion runs (a partial
-// promotion, not a full reorder).
+// No-projection snowflake — with NO explicit projection the pre-normalizer bails at the
+// projection (SELECT *) guard and the canonical per-boundary promotion runs (a partial
+// promotion, not a full reorder). With a projection the same dim-dim shape reorders
+// (see snowflake_composite_key_no_cross).
 //
 // FROM d1, d2, d3, fact with edges fact<->d1, fact<->d3, and a snowflake d2<->d3
 // (d2 has NO fact edge). Fact LAST lowers to (((d1 x d2) x d3) x fact):
@@ -741,7 +742,7 @@ TEST_CASE("optimizer::promote_star::snowflake_bails_to_partial_promotion") {
     REQUIRE_FALSE(validated.has_error());
 
     node_ptr out = planner::optimizer::promote_cross_joins(res, agg);
-    out = planner::optimizer::rewrite_hash_joins(res, out);
+    out = planner::optimizer::rewrite_hash_joins(res, out, nullptr);
 
     // Partial promotion: at least one CROSS remains, and the leaves were NOT
     // fact-fronted (fact stays the outermost right leaf).
@@ -751,12 +752,10 @@ TEST_CASE("optimizer::promote_star::snowflake_bails_to_partial_promotion") {
 }
 
 // ----------------------------------------------------------------------------
-// Bail-then-pristine — a star with a composite fact<->dim key (two equis for the
-// SAME (fact,dim) pair) is not a clean single-key star; the detector must track
-// multiplicity and bail, leaving the tree pristine for the canonical partial
-// promotion. Whatever the precise bail trigger (detection multiplicity here, or a
-// Phase-A verify failure on some other shape), the OBSERVABLE contract is identical:
-// the star full-reorder does NOT run, and the canonical path promotes what it can.
+// No-projection composite key — with NO explicit projection the pre-normalizer bails at
+// the projection (SELECT *) guard and the canonical partial promotion runs. With a
+// projection a composite fact<->dim key (two equis for the SAME pair) now reorders
+// (see snowflake_composite_key_no_cross); one key is claimed, the other stays residual.
 //
 // FROM d1, d2, fact ; fact<->d1 via TWO equis (f_a=d1_a AND f_b=d1_b), fact<->d2 via
 // one. Fact LAST ((d1 x d2) x fact): (d1 x d2) stays CROSS (no straddle); the top
@@ -787,10 +786,262 @@ TEST_CASE("optimizer::promote_star::composite_key_bails_to_partial_promotion") {
     REQUIRE_FALSE(validated.has_error());
 
     node_ptr out = planner::optimizer::promote_cross_joins(res, agg);
-    out = planner::optimizer::rewrite_hash_joins(res, out);
+    out = planner::optimizer::rewrite_hash_joins(res, out, nullptr);
 
     // Not fact-fronted; a CROSS survives (canonical partial promotion).
     CHECK(count_cross(out->children()[0]) >= 1);
     auto* top = static_cast<node_join_t*>(out->children()[0].get());
     CHECK(top->children()[1].get() == fact.get());
+}
+
+// ----------------------------------------------------------------------------
+// Snowflake with a composite fact key (Q9 shape). A dim->dim chain (region <- nation <-
+// supplier <- lineitem) means the FROM-order spine holds a dim-dim boundary with no
+// straddling equi, and the grandchild (region) precedes its parent (nation) in FROM, so a
+// naive fact+FROM-rest order would re-introduce a cartesian. partsupp joins the fact by a
+// COMPOSITE key (two eqs). The snowflake reorder (center by degree, expand by adjacency)
+// must leave NO cross: every boundary claims a straddling equi, and both composite-key eqs
+// survive (one claimed, one residual). Red: the old star/multi-edge detection bails and the
+// `(... x supplier) x partsupp` boundary stays CROSS.
+// ----------------------------------------------------------------------------
+TEST_CASE("optimizer::promote_star::snowflake_composite_key_no_cross") {
+    std::pmr::monotonic_buffer_resource arena;
+    auto* res = &arena;
+    logical_plan::storage_parameters sp{res};
+
+    // region(1) | nation(2) | supplier(2) | partsupp(2) | lineitem(2)  (fact LAST)
+    auto region = make_scan(res, {"r_regionkey"});
+    auto nation = make_scan(res, {"n_nationkey", "n_regionkey"});
+    auto supplier = make_scan(res, {"s_suppkey", "s_nationkey"});
+    auto partsupp = make_scan(res, {"ps_partkey", "ps_suppkey"});
+    auto lineitem = make_scan(res, {"l_partkey", "l_suppkey"});
+    auto source = cross_chain(res, {region, nation, supplier, partsupp, lineitem});
+
+    auto where = make_compare_union_expression(res, compare_type::union_and);
+    where->append_child(eq_keys(res, "l_suppkey", "s_suppkey"));     // lineitem <-> supplier
+    where->append_child(eq_keys(res, "s_nationkey", "n_nationkey")); // supplier <-> nation
+    where->append_child(eq_keys(res, "n_regionkey", "r_regionkey")); // nation <-> region (snowflake)
+    where->append_child(eq_keys(res, "ps_partkey", "l_partkey"));    // partsupp <-> lineitem (composite)
+    where->append_child(eq_keys(res, "ps_suppkey", "l_suppkey"));    // partsupp <-> lineitem (composite)
+    auto match = make_node_match(res, qualified_name_t{}, where);
+
+    // Columns from two leaves (lineitem + supplier) so the P-remap rewrites multi-leaf loci.
+    auto select = make_node_select(res);
+    select->append_expression(make_scalar_expression(res, scalar_type::get_field, bare_key(res, "l_partkey")));
+    select->append_expression(make_scalar_expression(res, scalar_type::get_field, bare_key(res, "s_suppkey")));
+
+    auto agg = make_node_aggregate(res, qualified_name_t{});
+    agg->append_child(source);
+    agg->append_child(match);
+    agg->append_child(select);
+
+    auto validated = services::dispatcher::validate_schema(test_validation_context(res), agg.get(), sp);
+    REQUIRE_FALSE(validated.has_error());
+
+    node_ptr out = planner::optimizer::promote_cross_joins(res, agg);
+    out = planner::optimizer::rewrite_hash_joins(res, out, nullptr);
+
+    // No dimension cartesian survives: every boundary claimed a straddling equi.
+    CHECK(count_cross(out->children()[0]) == 0);
+}
+
+// ----------------------------------------------------------------------------
+// Disconnected eq-graph (two separate fact<->dim pairs) is not one join tree; the
+// snowflake reorder must bail (|E| < |V|-1) and leave the canonical path to promote
+// what it can, which still leaves a CROSS at the inter-component boundary.
+// ----------------------------------------------------------------------------
+TEST_CASE("optimizer::promote_star::disconnected_eq_graph_bails") {
+    std::pmr::monotonic_buffer_resource arena;
+    auto* res = &arena;
+    logical_plan::storage_parameters sp{res};
+
+    // a(a_k, a_v) | b(b_k, b_v) | c(c_k, c_v) | d(d_k, d_v): two separate pairs.
+    auto a = make_scan(res, {"a_k", "a_v"});
+    auto b = make_scan(res, {"b_k", "b_v"});
+    auto c = make_scan(res, {"c_k", "c_v"});
+    auto d = make_scan(res, {"d_k", "d_v"});
+    auto source = cross_chain(res, {a, b, c, d});
+
+    auto where = make_compare_union_expression(res, compare_type::union_and);
+    where->append_child(eq_keys(res, "a_k", "b_k")); // a <-> b
+    where->append_child(eq_keys(res, "c_k", "d_k")); // c <-> d (no link between the pairs)
+    auto match = make_node_match(res, qualified_name_t{}, where);
+
+    auto select = make_node_select(res);
+    select->append_expression(make_scalar_expression(res, scalar_type::get_field, bare_key(res, "a_k")));
+
+    auto agg = make_node_aggregate(res, qualified_name_t{});
+    agg->append_child(source);
+    agg->append_child(match);
+    agg->append_child(select);
+
+    auto validated = services::dispatcher::validate_schema(test_validation_context(res), agg.get(), sp);
+    REQUIRE_FALSE(validated.has_error());
+
+    node_ptr out = planner::optimizer::promote_cross_joins(res, agg);
+    out = planner::optimizer::rewrite_hash_joins(res, out, nullptr);
+
+    // Disconnected -> bail; the canonical path leaves the inter-component boundary CROSS.
+    CHECK(count_cross(out->children()[0]) >= 1);
+}
+
+// ----------------------------------------------------------------------------
+// A mixed spine — an explicit LEFT join (with an ON) over a comma cross — must NOT be
+// reshaped into a cross chain: the rebuild would drop the LEFT join type and its ON. The
+// WHERE-equi graph (a<->b, b<->c) looks like a connected tree, so the OLD collector (which
+// recursed any 2-child join) would mangle it; the guard now accepts only a pure left-deep
+// CROSS spine and bails, leaving the LEFT boundary and its ON intact.
+// ----------------------------------------------------------------------------
+TEST_CASE("optimizer::promote_star::mixed_left_on_is_not_reshaped") {
+    std::pmr::monotonic_buffer_resource arena;
+    auto* res = &arena;
+    logical_plan::storage_parameters sp{res};
+
+    auto a = make_scan(res, {"a_v"});             // 1 col
+    auto b = make_scan(res, {"b_k", "b_v2"});     // 2 cols
+    auto c = make_scan(res, {"c_v", "c_v2", "c_k"}); // 3 cols
+
+    // (a x b) LEFT JOIN c ON b_k = c_k
+    auto cross_ab = make_node_join(res, join_type::cross);
+    cross_ab->append_child(a);
+    cross_ab->append_child(b);
+    cross_ab->append_expression(make_compare_expression(res, compare_type::all_true));
+
+    auto left_join = make_node_join(res, join_type::left);
+    left_join->append_child(cross_ab);
+    left_join->append_child(c);
+    left_join->append_expression(eq_keys(res, "b_k", "c_k"));
+
+    auto where = make_compare_union_expression(res, compare_type::union_and);
+    where->append_child(eq_keys(res, "a_v", "c_v"));   // a <-> c  (cross a x b has NO straddling eq)
+    where->append_child(eq_keys(res, "b_v2", "c_v2")); // b <-> c  (tree a-c-b)
+    auto match = make_node_match(res, qualified_name_t{}, where);
+
+    auto select = make_node_select(res);
+    select->append_expression(make_scalar_expression(res, scalar_type::get_field, bare_key(res, "a_v")));
+
+    auto agg = make_node_aggregate(res, qualified_name_t{});
+    agg->append_child(left_join);
+    agg->append_child(match);
+    agg->append_child(select);
+
+    auto validated = services::dispatcher::validate_schema(test_validation_context(res), agg.get(), sp);
+    REQUIRE_FALSE(validated.has_error());
+
+    node_ptr out = planner::optimizer::promote_cross_joins(res, agg);
+    out = planner::optimizer::rewrite_hash_joins(res, out, nullptr);
+
+    // The LEFT boundary and its ON survive; the inner comma cross is promoted but the top stays LEFT.
+    auto* top = static_cast<node_join_t*>(out->children()[0].get());
+    REQUIRE(top->type() == join_type::left);
+    REQUIRE_FALSE(top->expressions().empty());
+    auto* on = static_cast<compare_expression_t*>(top->expressions().front().get());
+    CHECK(on->type() == compare_type::eq);
+}
+
+// ----------------------------------------------------------------------------
+// (Q13) A LEFT join whose ON is `eq-key AND right-only predicate` must hash on the eq and push
+// the right-only predicate onto the build side, instead of lowering to a nested loop. Red: algo
+// stays nested (not hash); green: hash and the build scan carries the predicate.
+// ----------------------------------------------------------------------------
+TEST_CASE("optimizer::promote_star::left_join_right_only_on_hashes") {
+    std::pmr::monotonic_buffer_resource arena;
+    auto* res = &arena;
+
+    auto params = make_parameter_node(res);
+    auto p_one = params->add_parameter(components::vector::make_scalar(res, int64_t(1)),
+                                       components::vector::parameter_kind::literal);
+
+    auto a = make_scan(res, {"a_k", "a_v"});   // 2 cols @ 0,1
+    auto b = make_scan(res, {"b_k", "b_flag"}); // 2 cols @ 2,3
+
+    auto left_join = make_node_join(res, join_type::left);
+    left_join->append_child(a);
+    left_join->append_child(b);
+    auto on = make_compare_union_expression(res, compare_type::union_and);
+    on->append_child(eq_keys(res, "a_k", "b_k"));
+    on->append_child(cmp_key_param(res, compare_type::ne, "b_flag", p_one)); // right-only
+    left_join->append_expression(on);
+
+    auto select = make_node_select(res);
+    select->append_expression(make_scalar_expression(res, scalar_type::get_field, bare_key(res, "a_k")));
+
+    auto agg = make_node_aggregate(res, qualified_name_t{});
+    agg->append_child(left_join);
+    agg->append_child(select);
+
+    auto validated = services::dispatcher::validate_schema(test_validation_context(res), agg.get(), params->parameters());
+    REQUIRE_FALSE(validated.has_error());
+
+    node_ptr out = planner::optimizer::promote_cross_joins(res, agg);
+    out = planner::optimizer::rewrite_hash_joins(res, out, &params->parameters());
+
+    auto* top = static_cast<node_join_t*>(out->children()[0].get());
+    REQUIRE(top->type() == join_type::left);
+    CHECK(top->algo() == node_join_t::join_algo::hash);
+    // The build scan now carries the right-only predicate: a wrapper aggregate over the raw
+    // scan plus a match child (the raw scan is child[0], the pushed predicate child[1]).
+    REQUIRE(top->children().back()->type() == node_type::aggregate_t);
+    REQUIRE(top->children().back()->children().size() == 2);
+    CHECK(top->children().back()->children()[1]->type() == node_type::match_t);
+}
+
+// ----------------------------------------------------------------------------
+// (Q2 guard) A LEFT join whose left wrapper carries a non-passthrough payload (a WHERE match) must
+// NOT be reshaped: the wrapper has more than the bare spine, so its output would not be a plain pass-
+// through. The comma spine stays on the canonical path, so a cross survives. Red: the old guard
+// descended into any left aggregate and replaced child[0] regardless of the extra payload.
+// ----------------------------------------------------------------------------
+TEST_CASE("optimizer::promote_star::left_wrapper_where_payload_not_reordered") {
+    std::pmr::monotonic_buffer_resource arena;
+    auto* res = &arena;
+    logical_plan::storage_parameters sp{res};
+
+    // A fact-last snowflake (region <- nation <- supplier <- lineitem, partsupp composite) whose LEFT
+    // wrapper also carries a WHERE (a non-passthrough payload). The reorder must bail, so the dim x dim
+    // cross survives on the canonical path.
+    auto region = make_scan(res, {"r_regionkey"});
+    auto nation = make_scan(res, {"n_nationkey", "n_regionkey"});
+    auto supplier = make_scan(res, {"s_suppkey", "s_nationkey"});
+    auto partsupp = make_scan(res, {"ps_partkey", "ps_suppkey"});
+    auto lineitem = make_scan(res, {"l_partkey", "l_suppkey"});
+    auto spine = cross_chain(res, {region, nation, supplier, partsupp, lineitem});
+
+    auto params = make_parameter_node(res);
+    auto p_one = params->add_parameter(components::vector::make_scalar(res, int64_t(1)),
+                                       components::vector::parameter_kind::literal);
+
+    auto left_agg = make_node_aggregate(res, qualified_name_t{});
+    left_agg->append_child(spine);
+    left_agg->append_child(make_node_match(res, qualified_name_t{}, eq_key_param(res, "r_regionkey", p_one)));
+
+    auto sub = make_scan(res, {"sub_k"});
+    auto right_agg = make_node_aggregate(res, qualified_name_t{});
+    right_agg->append_child(sub);
+
+    auto left_join = make_node_join(res, join_type::left);
+    left_join->append_child(left_agg);
+    left_join->append_child(right_agg);
+    left_join->append_expression(eq_keys(res, "l_partkey", "sub_k"));
+
+    auto where = make_compare_union_expression(res, compare_type::union_and);
+    where->append_child(eq_keys(res, "l_suppkey", "s_suppkey"));
+    where->append_child(eq_keys(res, "s_nationkey", "n_nationkey"));
+    where->append_child(eq_keys(res, "n_regionkey", "r_regionkey"));
+    where->append_child(eq_keys(res, "ps_partkey", "l_partkey"));
+    where->append_child(eq_keys(res, "ps_suppkey", "l_suppkey"));
+    auto match = make_node_match(res, qualified_name_t{}, where);
+
+    auto agg = make_node_aggregate(res, qualified_name_t{});
+    agg->append_child(left_join);
+    agg->append_child(match);
+
+    auto validated = services::dispatcher::validate_schema(test_validation_context(res), agg.get(), params->parameters());
+    REQUIRE_FALSE(validated.has_error());
+
+    node_ptr out = planner::optimizer::promote_cross_joins(res, agg);
+    out = planner::optimizer::rewrite_hash_joins(res, out, nullptr);
+
+    // The wrapper is not a passthrough, so the spine is NOT fact-fronted: a cross survives.
+    CHECK(count_cross(out->children()[0]) >= 1);
 }

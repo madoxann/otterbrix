@@ -66,8 +66,13 @@ namespace {
             case logical_type::DECIMAL: {
                 const auto* extension =
                     reinterpret_cast<const components::types::decimal_logical_type_extension*>(type.extension());
-                return static_cast<double>(column.get_value<int64_t>(row)) /
-                       std::pow(10.0, static_cast<double>(extension->scale()));
+                // The scaled integer lives in whichever storage its width chose — INT64 or INT128.
+                const auto storage = type.to_physical_type();
+                const components::types::int128_t raw =
+                    storage == components::types::physical_type::INT128
+                        ? column.get_value<components::types::int128_t>(row)
+                        : components::types::int128_t{column.get_value<int64_t>(row)};
+                return static_cast<double>(raw) / std::pow(10.0, static_cast<double>(extension->scale()));
             }
             default:
                 FAIL("projected column is not a numeric type");

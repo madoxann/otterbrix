@@ -3,6 +3,7 @@
 #include <components/casts/cast_registry.hpp>
 #include <components/operators/resolve_operator.hpp>
 #include <components/types/types.hpp>
+#include <core/result_wrapper.hpp>
 
 namespace services::dispatcher {
 
@@ -12,15 +13,22 @@ namespace services::dispatcher {
         components::types::complex_logical_type lhs_target;
         components::types::complex_logical_type rhs_target;
         components::operators::resolved_operator_t op;
+        // Отказ вывода типа (например, непредставимая сумма масштабов произведения): причина известна здесь,
+        // вызывающий обязан показать её как есть, не подменяя «оператор не определён».
+        core::error_t error{core::error_t::no_error()};
     };
 
-    [[nodiscard]] resolved_arithmetic_t resolve_arithmetic(const components::casts::cast_registry_t& registry,
-                                                           components::operators::operator_code code,
-                                                           const components::types::complex_logical_type& lhs,
-                                                           const components::types::complex_logical_type& rhs);
+    [[nodiscard]] resolved_arithmetic_t
+    resolve_arithmetic(std::pmr::memory_resource* resource,
+                       const components::casts::cast_registry_t& registry,
+                       components::operators::operator_code code,
+                       const components::types::complex_logical_type& lhs,
+                       const components::types::complex_logical_type& rhs);
 
-    [[nodiscard]] resolved_arithmetic_t resolve_arithmetic(const components::casts::cast_registry_t& registry,
-                                                           components::operators::operator_code code,
-                                                           const components::types::complex_logical_type& operand);
+    [[nodiscard]] resolved_arithmetic_t
+    resolve_arithmetic(std::pmr::memory_resource* resource,
+                       const components::casts::cast_registry_t& registry,
+                       components::operators::operator_code code,
+                       const components::types::complex_logical_type& operand);
 
 } // namespace services::dispatcher

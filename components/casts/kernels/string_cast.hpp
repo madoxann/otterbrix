@@ -227,8 +227,9 @@ namespace components::casts::kernels {
         }
 
         template<typename To>
-        [[nodiscard]] std::optional<To> parse_datetime(std::string_view text,
-                                                       const graph_execution_context& context) noexcept {
+        [[nodiscard]] std::optional<To> parse_datetime(const graph_execution_context& context,
+                                                       std::pmr::memory_resource* resource,
+                                                       std::string_view text) noexcept {
             if constexpr (std::is_same_v<To, core::date::date_t>) {
                 return core::date::parse_date(text);
             } else if constexpr (std::is_same_v<To, core::date::time_t>) {
@@ -241,7 +242,12 @@ namespace components::casts::kernels {
                 return core::date::parse_timestamptz(text, context.timezone_offset);
             } else {
                 static_assert(std::is_same_v<To, core::date::interval_t>, "unsupported string -> date/time target");
-                return core::date::parse_interval(text);
+                // Интервал вне полей — здесь тот же отказ, что и неверный формат.
+                const auto parsed = core::date::parse_interval(resource, text);
+                if (parsed.has_error() || !parsed.value()) {
+                    return std::nullopt;
+                }
+                return parsed.value();
             }
         }
 
@@ -525,7 +531,7 @@ namespace components::casts::kernels {
                 continue;
             }
             const std::optional<To> parsed =
-                detail::parse_datetime<To>(source.get_value<std::string_view>(row), context);
+                detail::parse_datetime<To>(context, result->resource(), source.get_value<std::string_view>(row));
             if (!parsed.has_value()) {
                 return core::error_t{core::error_code_t::invalid_datetime_format,
                                      std::pmr::string{"parse error", result->resource()}};
@@ -546,7 +552,7 @@ namespace components::casts::kernels {
                 continue;
             }
             const std::optional<To> parsed =
-                detail::parse_datetime<To>(source.get_value<std::string_view>(row), context);
+                detail::parse_datetime<To>(context, result->resource(), source.get_value<std::string_view>(row));
             if (!parsed.has_value()) {
                 result->set_null(row, true);
                 continue;

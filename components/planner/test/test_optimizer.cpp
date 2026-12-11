@@ -1202,7 +1202,7 @@ TEST_CASE("optimizer::promote_cross_join::comma_join_becomes_inner_hash") {
     REQUIRE(scan_b->output_types().size() == 1);
 
     node_ptr out = components::planner::optimizer::promote_cross_joins(&resource, outer);
-    out = components::planner::optimizer::rewrite_hash_joins(&resource, out);
+    out = components::planner::optimizer::rewrite_hash_joins(&resource, out, nullptr);
 
     REQUIRE(out == outer);
     auto* agg = static_cast<node_aggregate_t*>(out.get());
@@ -2417,7 +2417,7 @@ TEST_CASE("optimizer::hash_join::cast_key_operand_is_hashed") {
                                                                 compare_type::eq,
                                                                 cast_key::widened_k(&resource),
                                                                 pruned_key(&resource, "k2", 3)));
-        auto out = components::planner::optimizer::rewrite_hash_joins(&resource, join);
+        auto out = components::planner::optimizer::rewrite_hash_joins(&resource, join, nullptr);
         REQUIRE(out == join);
         CHECK(static_cast<node_join_t*>(join.get())->algo() == node_join_t::join_algo::hash);
     }
@@ -2431,7 +2431,7 @@ TEST_CASE("optimizer::hash_join::on_is_normalised_left_operand_first") {
                                                             compare_type::eq,
                                                             pruned_key(&resource, "k2", 3),
                                                             cast_key::widened_k(&resource)));
-    components::planner::optimizer::rewrite_hash_joins(&resource, join);
+    components::planner::optimizer::rewrite_hash_joins(&resource, join, nullptr);
     REQUIRE(static_cast<node_join_t*>(join.get())->algo() == node_join_t::join_algo::hash);
     auto* on = static_cast<compare_expression_t*>(join->expressions()[0].get());
     CHECK(cast_key::key_under_cast(on->left()).path()[0] == 1);
@@ -2447,7 +2447,7 @@ TEST_CASE("optimizer::hash_join::keys_from_one_side_stay_nested") {
                                                             compare_type::eq,
                                                             cast_key::widened_k(&resource),
                                                             pruned_key(&resource, "a", 0)));
-    components::planner::optimizer::rewrite_hash_joins(&resource, join);
+    components::planner::optimizer::rewrite_hash_joins(&resource, join, nullptr);
     CHECK(static_cast<node_join_t*>(join.get())->algo() == node_join_t::join_algo::nested);
 }
 
@@ -2498,7 +2498,7 @@ TEST_CASE("optimizer::promote_cross_join::comma_join_on_narrow_key_becomes_inner
     REQUIRE_FALSE(validated.has_error());
 
     node_ptr out = components::planner::optimizer::promote_cross_joins(&resource, outer);
-    out = components::planner::optimizer::rewrite_hash_joins(&resource, out);
+    out = components::planner::optimizer::rewrite_hash_joins(&resource, out, nullptr);
 
     REQUIRE(out == outer);
     auto* agg = static_cast<node_aggregate_t*>(out.get());
@@ -2773,7 +2773,7 @@ TEST_CASE("optimizer::eager_aggregation::cast_join_key_is_pushed") {
     join->append_child(b);
     const param_storage cast_k{cast_key::widened(r, eag::col(r, "k", 2))};
     join->append_expression(make_compare_expression(r, compare_type::eq, cast_k, param_storage{eag::col(r, "k", 3)}));
-    components::planner::optimizer::rewrite_hash_joins(r, join);
+    components::planner::optimizer::rewrite_hash_joins(r, join, nullptr);
     REQUIRE(static_cast<node_join_t*>(join.get())->algo() == node_join_t::join_algo::hash);
 
     auto aexpr = make_aggregate_expression(r, "min", key(r, "m"), eag::col(r, "x", 1));

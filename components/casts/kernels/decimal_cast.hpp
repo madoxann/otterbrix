@@ -4,9 +4,11 @@
 #include <components/casts/kernels/numeric_convert.hpp>
 #include <components/types/operations_helper.hpp>
 
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace components::casts::kernels {
@@ -103,7 +105,9 @@ namespace components::casts::kernels {
                                            const graph_execution_context&,
                                            uint64_t count) noexcept {
         types::physical_type physical = source.type().to_physical_type();
-        uint8_t scale = source.type().extension_as<types::decimal_logical_type_extension>()->scale();
+        const auto* source_decimal = source.type().extension_as<types::decimal_logical_type_extension>();
+        uint8_t width = source_decimal->width();
+        uint8_t scale = source_decimal->scale();
         for (uint64_t row = 0; row < count; ++row) {
             if (source.is_null(row)) {
                 result->set_null(row, true);
@@ -120,7 +124,21 @@ namespace components::casts::kernels {
                     out = std::numeric_limits<Target>::quiet_NaN();
                 }
             } else {
-                out = static_cast<Target>(static_cast<double>(raw) / types::DOUBLE_POWERS_OF_TEN[scale]);
+                // One rounding: parse the target from the decimal's own digits, the way a literal of the same
+                // value would parse. Casting the scaled integer to double first rounds twice — a DECIMAL(38,37)
+                // a hair above the halfway point to the next double came out below it, and the DECIMAL(16,15) of
+                // nines tied up to 10.0 — and long double's 64-bit significand does not carry 38 digits either.
+                const std::string spelled = types::decimal_to_string(raw, width, scale);
+                const char* begin = spelled.data();
+                const char* end = begin + spelled.size();
+                const auto parsed = std::from_chars(begin, end, out);
+                if (parsed.ec == std::errc::result_out_of_range) {
+                    out = spelled.front() == '-' ? -std::numeric_limits<Target>::infinity()
+                                                 : std::numeric_limits<Target>::infinity();
+                } else if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                    // decimal_to_string of a non-special value always lays out a plain number.
+                    out = static_cast<Target>(0);
+                }
             }
             result->set_value(row, out);
         }

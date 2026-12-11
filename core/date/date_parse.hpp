@@ -2,8 +2,13 @@
 
 #include "date_types.hpp"
 #include "time_zone.hpp"
+#include <algorithm>
 #include <charconv>
+#include <core/result_wrapper.hpp>
+#include <limits>
+#include <memory_resource>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace core::date {
@@ -52,6 +57,8 @@ namespace core::date {
         }
 
         // Parse optional fractional seconds '.ddddddd' → microseconds.
+        // В значение идут шесть старших разрядов: младше микросекунды всё равно отбрасывается, а все цифры
+        // длинной дроби в int64 не помещаются.
         inline microseconds parse_frac_us(std::string_view s, size_t& pos) {
             if (pos >= s.size() || s[pos] != '.')
                 return microseconds{0};
@@ -61,11 +68,13 @@ namespace core::date {
             size_t digits = pos - start;
             if (digits == 0)
                 return microseconds{0};
+            const size_t kept = std::min(digits, size_t{6});
             int64_t frac = 0;
-            for (size_t i = start; i < pos; ++i) frac = frac * 10 + (s[i] - '0');
-            int pad = 6 - static_cast<int>(digits);
+            for (size_t i = start; i < start + kept; ++i) {
+                frac = frac * 10 + (s[i] - '0');
+            }
+            int pad = 6 - static_cast<int>(kept);
             for (int i = 0; i < pad; ++i) frac *= 10;
-            for (int i = pad; i < 0; ++i) frac /= 10;
             return microseconds{frac};
         }
 
@@ -245,12 +254,20 @@ namespace core::date {
         return detail::parse_time_us(s, pos) && detail::has_tz_offset(s, pos);
     }
 
+    // PostgreSQL 22003: интервал верен по форме, но не помещается в поля interval_t.
+    inline core::error_t interval_out_of_range(std::pmr::memory_resource* resource, std::string_view literal) {
+        return core::error_t{core::error_code_t::numeric_value_out_of_range,
+                             std::pmr::string{"interval out of range: " + std::string(literal), resource}};
+    }
+
     // INTERVAL: 'N unit [N unit ...] [HH:MM:SS[.ffffff]]'
     // Supported units: year/yr, month/mon, week, day, hour, minute/min, second/sec
     // Examples: '2 years 3 months', '10 days 04:30:00', '1 hour 30 minutes'
-    inline std::optional<interval_t> parse_interval(std::string_view s) {
-        int32_t total_months = 0, total_days = 0;
-        microseconds total_time{0};
+    // Слагаемые копятся в 128 битах, без переполнения; после разбора итог сверяется с полями interval_t
+    // (дни и месяцы — int32, время — int64). Ошибка — верный по форме интервал вне этих полей; nullopt — не интервал.
+    inline core::result_wrapper_t<std::optional<interval_t>> parse_interval(std::pmr::memory_resource* resource,
+                                                                           std::string_view s) {
+        absl::int128 total_months = 0, total_days = 0, total_time = 0;
         size_t pos = 0;
         bool parsed_any = false;
 
@@ -274,26 +291,26 @@ namespace core::date {
                 auto tu = detail::parse_time_us(s, pos);
                 if (!tu)
                     return std::nullopt;
-                total_time += *tu;
+                total_time += tu->count();
                 parsed_any = true;
                 break;
             }
 
             if (detail::try_keyword(s, pos, "year") || detail::try_keyword(s, pos, "yr")) {
-                total_months += val * 12;
+                total_months += absl::int128{val} * 12;
             } else if (detail::try_keyword(s, pos, "month") || detail::try_keyword(s, pos, "mon")) {
                 total_months += val;
             } else if (detail::try_keyword(s, pos, "week")) {
-                total_days += val * 7;
+                total_days += absl::int128{val} * 7;
             } else if (detail::try_keyword(s, pos, "day")) {
                 total_days += val;
             } else if (detail::try_keyword(s, pos, "hour")) {
-                total_time += microseconds{int64_t(val) * 3600 * 1'000'000};
+                total_time += int64_t(val) * 3600 * 1'000'000;
             } else if (detail::try_keyword(s, pos, "minute") || detail::try_keyword(s, pos, "min")) {
-                total_time += microseconds{int64_t(val) * 60 * 1'000'000};
+                total_time += int64_t(val) * 60 * 1'000'000;
             } else if (detail::try_keyword(s, pos, "second") || detail::try_keyword(s, pos, "sec")) {
-                total_time += microseconds{int64_t(val) * 1'000'000};
-                total_time += detail::parse_frac_us(s, pos);
+                total_time += int64_t(val) * 1'000'000;
+                total_time += detail::parse_frac_us(s, pos).count();
             } else {
                 return std::nullopt;
             }
@@ -302,7 +319,12 @@ namespace core::date {
 
         if (!parsed_any)
             return std::nullopt;
-        return interval_t{total_time, days{total_days}, months{total_months}};
+        if (total_months > std::numeric_limits<int32_t>::max() || total_days > std::numeric_limits<int32_t>::max() ||
+            total_time > std::numeric_limits<int64_t>::max()) {
+            return interval_out_of_range(resource, s);
+        }
+        return interval_t{microseconds{static_cast<int64_t>(total_time)}, days{static_cast<int32_t>(total_days)},
+                          months{static_cast<int32_t>(total_months)}};
     }
 
 } // namespace core::date

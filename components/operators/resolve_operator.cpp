@@ -1,5 +1,7 @@
 #include "resolve_operator.hpp"
 
+#include <algorithm>
+
 namespace components::operators {
 
     namespace {
@@ -33,6 +35,27 @@ namespace components::operators {
         }
 
     } // namespace
+
+    core::result_wrapper_t<resolved_operator_t>
+    resolve_decimal_multiply(std::pmr::memory_resource* resource, const complex_logical_type& lhs,
+                             const complex_logical_type& rhs) {
+        const auto* left = lhs.extension_as<types::decimal_logical_type_extension>();
+        const auto* right = rhs.extension_as<types::decimal_logical_type_extension>();
+        const uint32_t scale = uint32_t{left->scale()} + right->scale();
+        if (scale > types::DECIMAL_MAX_WIDTH) {
+            return core::error_t(
+                core::error_code_t::numeric_value_out_of_range,
+                std::pmr::string{"multiply needs scale " + std::to_string(scale) +
+                                     ", which DECIMAL(38) cannot hold: cast to DOUBLE or a lower scale",
+                                 resource});
+        }
+        const uint32_t width =
+            std::min<uint32_t>(types::DECIMAL_MAX_WIDTH, uint32_t{left->width()} + right->width());
+        VALUE_OR_RETURN(auto type, complex_logical_type::create_decimal(resource,
+                                                                        static_cast<uint8_t>(width),
+                                                                        static_cast<uint8_t>(scale)));
+        return resolved_operator_t{std::move(type)};
+    }
 
     std::optional<resolved_operator_t> resolve_operator(operator_code code, const complex_logical_type& operand) {
         // Every unary operator over NULL is NULL
@@ -137,16 +160,19 @@ namespace components::operators {
                 return std::nullopt;
             }
             case operator_code::multiply: {
-                if (lhs.type() == logical_type::INTERVAL && types::is_numeric(rhs.type())) {
+                if (lhs.type() == logical_type::INTERVAL &&
+                    (types::is_numeric(rhs.type()) || rhs.type() == logical_type::DECIMAL)) {
                     return resolved_operator_t{lhs};
                 }
-                if (types::is_numeric(lhs.type()) && rhs.type() == logical_type::INTERVAL) {
+                if ((types::is_numeric(lhs.type()) || lhs.type() == logical_type::DECIMAL) &&
+                    rhs.type() == logical_type::INTERVAL) {
                     return resolved_operator_t{rhs};
                 }
                 return std::nullopt;
             }
             case operator_code::divide: {
-                if (lhs.type() == logical_type::INTERVAL && types::is_numeric(rhs.type())) {
+                if (lhs.type() == logical_type::INTERVAL &&
+                    (types::is_numeric(rhs.type()) || rhs.type() == logical_type::DECIMAL)) {
                     return resolved_operator_t{lhs};
                 }
                 return std::nullopt;

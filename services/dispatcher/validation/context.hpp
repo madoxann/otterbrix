@@ -20,6 +20,14 @@ namespace services::dispatcher::validation {
         stay_untyped,
     };
 
+    // The nearest outer scope of a LATERAL body. `hit` records that the body really resolved a name in
+    // the outer level — the binding-level proof that the body is correlated (an absence of outer paths
+    // alone proves nothing: a local column past a narrow projection also carries a large path).
+    struct outer_scope_t {
+        const named_schema* schema;
+        bool hit{false};
+    };
+
     struct validation_context_t {
         std::pmr::memory_resource* resource;
         // Null when the plan needed no catalog lookups (hand-built plans, most unit tests).
@@ -33,6 +41,10 @@ namespace services::dispatcher::validation {
         parameter_types_t* parameter_types = nullptr;
         // When set, the RETURNING columns of the statement's INSERT / UPDATE / DELETE.
         named_schema* returning = nullptr;
+        // The nearest outer scope, set only while validating a LATERAL body: a bare name the body's own
+        // FROM does not answer is looked up here — the inner level first, the outer only on its miss, and
+        // an ambiguity inside either level is that level's own error (validate_key(left=inner, right=outer)).
+        outer_scope_t* outer_scope = nullptr;
     };
 
 } // namespace services::dispatcher::validation

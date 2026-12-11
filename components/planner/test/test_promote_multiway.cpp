@@ -154,7 +154,7 @@ TEST_CASE("optimizer::promote_cross_join::multiway_three_table") {
 
     node_ptr root = agg;
     root = planner::optimizer::promote_cross_joins(res, root);
-    root = planner::optimizer::rewrite_hash_joins(res, root);
+    root = planner::optimizer::rewrite_hash_joins(res, root, nullptr);
 
     auto* agg_after = static_cast<node_aggregate_t*>(root.get());
     REQUIRE(agg_after->children().size() >= 2);

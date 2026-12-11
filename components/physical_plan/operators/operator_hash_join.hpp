@@ -1,6 +1,8 @@
 #pragma once
 
+#include <limits>
 #include <components/execution_dag/execution_dag.hpp>
+#include <components/expressions/execution_dag_builder.hpp>
 #include <components/expressions/expression.hpp>
 #include <components/logical_plan/node_join.hpp>
 #include <components/physical_plan/operators/join_utils.hpp>
@@ -11,6 +13,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -31,7 +34,6 @@ namespace components::operators {
         // unique on the build side, and because distinct keys may collide on the
         // hash — the probe always CONFIRMS by a typed cell-by-cell comparison, so a
         // collision only costs an extra failed verify, never a wrong row.
-        using right_index_t = std::pmr::unordered_multimap<uint64_t, row_ref>;
     } // namespace hash_join_detail
 
     // Equi-join fast path: substituted for operator_join_t only when the ON
@@ -63,13 +65,17 @@ namespace components::operators {
         // [left, right] order. Defaulted so the (still unswapped) call sites and the
         // nested-loop lowering compile unchanged; the build-side heuristic sets it.
         // INNER-only — an outer join is never swapped.
+        // `residual` is the part of an ON that is not the equi-key (the Q21 semi/anti shape): it is
+        // checked against each same-key candidate, and a FALSE or UNKNOWN candidate means "keep
+        // looking". A null residual keeps the plain key-only behaviour for every join type.
         operator_hash_join_t(std::pmr::memory_resource* resource,
                              log_t log,
                              type join_type,
                              std::pmr::vector<expressions::expression_ptr> probe_keys,
                              std::pmr::vector<expressions::expression_ptr> build_keys,
                              bool swapped = false,
-                             bool single_match = false);
+                             bool single_match = false,
+                             expressions::expression_ptr residual = nullptr);
 
         // The join is a SINK on its build side (it must fully retain the right
         // input before any match can be decided) and STREAMING on its probe side
@@ -95,15 +101,29 @@ namespace components::operators {
             build_rows_ = 0;
             probe_graph_.reset();
             build_graph_.reset();
+            residual_graph_.reset();
+            residual_chunks_.clear();
             build_keys_.clear();
             probe_keys_.clear();
-            right_index_.clear();
+            entry_hash_.clear();
+            entry_ref_.clear();
+            entry_next_.clear();
+            buckets_.clear();
+            bucket_mask_ = 0;
             res_types_.clear();
             build_matched_.clear();
             build_chunk_offsets_.clear();
             indices_left_.clear();
             indices_right_.clear();
             builder_.reset();
+        }
+
+        // The build input's column types as the logical plan knows them. The degenerate
+        // empty-build guard has no chunk to read a schema from; a LEFT join needs them to keep its
+        // NULL extension when the build legitimately empties (the Q20 scalar wrapper's aggregate
+        // over an emptied body).
+        void set_build_types(std::pmr::vector<components::types::complex_logical_type> types) {
+            build_types_ = std::move(types);
         }
 
     private:
@@ -120,18 +140,33 @@ namespace components::operators {
         std::pmr::vector<expressions::expression_ptr> build_key_exprs_;
         std::unique_ptr<execution_dag::execution_dag_t> probe_graph_;
         std::unique_ptr<execution_dag::execution_dag_t> build_graph_;
+        // The residual of a semi/anti ON (Q21): evaluated over a merged (probe row, build chunk) row,
+        // against the same merged layout the nested-loop join uses.
+        expressions::expression_ptr residual_;
+        expressions::condition_kind residual_condition_{expressions::condition_kind::always};
+        std::unique_ptr<execution_dag::execution_dag_t> residual_graph_;
+        std::pmr::vector<vector::data_chunk_t> residual_chunks_{resource_};
         // One key chunk per build chunk, taken out of the build graph; the probe's is referenced, never copied.
         std::pmr::vector<vector::data_chunk_t> build_keys_{resource_};
         std::pmr::vector<vector::data_chunk_t> probe_keys_{resource_};
         std::vector<uint64_t> key_columns_;
         std::vector<size_t> indices_left_;
         std::vector<size_t> indices_right_;
+        std::pmr::vector<components::types::complex_logical_type> build_types_{resource_};
 
         // --- Build/probe state (shared by push) ---
         bool layout_ready_{false};
         bool index_built_{false};
         uint64_t build_rows_{0};
-        hash_join_detail::right_index_t right_index_{resource_};
+        // (PR flat index) The build-side index, replacing a pmr unordered_multimap: one chain per
+        // bucket, entries appended in build order. bucket_count is a power of two >= 16 sized to
+        // twice the entry count, so chains stay short; a uint32 entry id bounds the build side.
+        static constexpr uint32_t k_no_entry = std::numeric_limits<uint32_t>::max();
+        std::pmr::vector<uint64_t> entry_hash_{resource_};
+        std::pmr::vector<hash_join_detail::row_ref> entry_ref_{resource_};
+        std::pmr::vector<uint32_t> entry_next_{resource_};
+        std::pmr::vector<uint32_t> buckets_{resource_};
+        uint32_t bucket_mask_{0};
         std::pmr::vector<types::complex_logical_type> res_types_{resource_};
         // RIGHT/FULL only: a flat "matched" marker (one byte per build row) over all
         // build chunks, with per-chunk start offsets so a row_ref{chunk,row} maps to
@@ -157,6 +192,13 @@ namespace components::operators {
         // shared join_builder. Marks matched build rows for right/full.
         [[nodiscard]] core::error_t
         probe_batch_(pipeline::context_t* ctx, const vector::data_chunk_t& probe, chunks_vector_t& out);
+        // (Q21/A+) the semi/anti residual over dense batches of the verified pairs.
+        [[nodiscard]] core::error_t probe_batch_residual_dense_(pipeline::context_t* ctx,
+                                                                const vector::data_chunk_t& probe,
+                                                                chunks_vector_t& out,
+                                                                const vector::data_chunk_t& keys,
+                                                                const uint64_t* h,
+                                                                uint64_t n);
         // Emit unmatched build rows (right/full) NULL-padded on the left side.
         void emit_unmatched_build_(chunks_vector_t& out);
     };

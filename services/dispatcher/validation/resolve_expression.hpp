@@ -45,6 +45,10 @@ namespace services::dispatcher::validation {
         // How the result may be converted to required_type: an assigned value (UPDATE SET) allows assignment casts.
         components::casts::cast_type required_level{components::casts::cast_type::implicit};
         untyped_literals literals{untyped_literals::become_text};
+        // The nearest outer scope of a LATERAL body: a bare name the body's own schema does not carry is
+        // looked up here after the inner miss — levels, not a join's two sides (the inner wins an overlap).
+        // A hit marks the scope: the body is correlated by binding, not by path arithmetic.
+        outer_scope_t* outer_scope{nullptr};
     };
 
     // A result type the validator has set: INVALID is the type of an expression it has not resolved yet.

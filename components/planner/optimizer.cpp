@@ -55,7 +55,12 @@ namespace components::planner {
         // cross-contaminate).
         node = optimizer::pushdown_cte_filter(resource, std::move(node));
         node = optimizer::pushdown_filter(resource, std::move(node));
-        node = optimizer::rewrite_hash_joins(resource, std::move(node));
+        // A second promote pass: the pushdown just moved conjuncts down to the crosses a first pass
+        // could not see (they sit under a rewrite's join, not under the statement's own WHERE). The
+        // wrapping this rule does is why it ran before the pushdown the first time; after it, only the
+        // hash selection follows, which reads the equi-keys this pass settles.
+        node = optimizer::promote_cross_joins(resource, std::move(node));
+        node = optimizer::rewrite_hash_joins(resource, std::move(node), parameters ? &parameters->parameters() : nullptr);
 
         // Eager (partial) aggregation pushdown through an INNER equi-join: push a
         // MIN/MAX partial reduce onto the single join side that owns every group key
